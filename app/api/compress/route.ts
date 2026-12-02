@@ -1,16 +1,12 @@
 import { NextResponse } from "next/server";
+import { spawn } from "child_process";
 import fs from "fs";
 import os from "os";
 import path from "path";
 import { promisify } from "util";
 import zlib from "zlib";
 import sharp from "sharp";
-import ffmpeg from "fluent-ffmpeg";
-import ffmpegStatic from "ffmpeg-static";
-
-if (typeof ffmpegStatic === "string") {
-  ffmpeg.setFfmpegPath(ffmpegStatic);
-}
+import ffmpegPath from "ffmpeg-static";
 
 export const runtime = "nodejs";
 
@@ -121,7 +117,8 @@ async function compressImage(input: Buffer, ext: string, mode: Mode): Promise<Bu
     case "png": return img.png({ compressionLevel: 9, effort: 10, palette: max }).toBuffer();
     case "webp": return img.webp({ quality: max ? 55 : 80 }).toBuffer();
     case "avif": return img.avif({ quality: max ? 40 : 60 }).toBuffer();
-    case "gif": return img.gif({ effort: 10, colours: max ? 64 : 256 }).toBuffer();
+    // sharp ≥0.35 rounds colours up to 2/4/16/256, so 16 is the only real step down from 256.
+    case "gif": return img.gif({ effort: 10, colours: max ? 16 : 256 }).toBuffer();
     default: throw new Error(`Unsupported image format: ${ext}`);
   }
 }
@@ -147,18 +144,25 @@ async function compressMedia(input: Buffer, ext: string, isAudio: boolean, mode:
     }
     // Other containers: let ffmpeg pick its default encoders for that format.
 
-    await new Promise<void>((resolve, reject) => {
-      ffmpeg(inPath)
-        .outputOptions(opts)
-        .on("error", reject)
-        .on("end", () => resolve())
-        .save(outPath);
-    });
-
+    await runFfmpeg(["-hide_banner", "-loglevel", "error", "-y", "-i", inPath, ...opts, outPath]);
     return await fs.promises.readFile(outPath);
   } finally {
     fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+function runFfmpeg(args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (!ffmpegPath) return reject(new Error("ffmpeg binary not found"));
+    // Arguments go straight to the binary (no shell), so filenames can't inject commands.
+    const proc = spawn(ffmpegPath, args, { stdio: ["ignore", "ignore", "pipe"] });
+    let stderr = "";
+    proc.stderr.on("data", (chunk) => (stderr = (stderr + chunk).slice(-4000)));
+    proc.on("error", reject);
+    proc.on("close", (code) =>
+      code === 0 ? resolve() : reject(new Error(`ffmpeg exited with ${code}: ${stderr.trim()}`)),
+    );
+  });
 }
 
 function contentDisposition(name: string) {

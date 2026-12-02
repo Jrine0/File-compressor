@@ -30,7 +30,9 @@ export default function Home() {
 
   // Free every blob URL when the page goes away.
   const historyRef = useRef(history);
-  historyRef.current = history;
+  useEffect(() => {
+    historyRef.current = history;
+  }, [history]);
   useEffect(() => () => historyRef.current.forEach((r) => URL.revokeObjectURL(r.url)), []);
 
   const pickFile = (f: File | null) => {
