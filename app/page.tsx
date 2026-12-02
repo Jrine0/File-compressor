@@ -1,135 +1,131 @@
 "use client";
-import { useState, useRef, useCallback, useMemo } from "react";
+import { useEffect, useRef, useState } from "react";
+
+const MAX_BYTES = 200 * 1024 * 1024; // keep in sync with app/api/compress/route.ts
+const HISTORY_LIMIT = 10;
+
+type Result = {
+  url: string;
+  name: string;
+  originalName: string;
+  originalSize: number;
+  size: number;
+  shrunk: boolean;
+};
+
+const formatSize = (size: number) =>
+  size >= 1024 * 1024 ? `${(size / (1024 * 1024)).toFixed(2)} MB` : `${(size / 1024).toFixed(2)} KB`;
+
+const isArchive = (name: string) => name.endsWith(".zst") || name.endsWith(".br");
 
 export default function Home() {
   const [file, setFile] = useState<File | null>(null);
-  const [compressed, setCompressed] = useState<string | null>(null);
-  const [compressionHistory, setCompressionHistory] = useState<
-    { name: string; url: string; size: number; type: string }[]
-  >([]);
+  const [result, setResult] = useState<Result | null>(null);
+  const [history, setHistory] = useState<Result[]>([]);
   const [loading, setLoading] = useState(false);
-  const [compressionMode, setCompressionMode] = useState<"quality" | "max">("quality");
-  const dropRef = useRef<HTMLDivElement>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [mode, setMode] = useState<"quality" | "max">("quality");
+  const inputRef = useRef<HTMLInputElement>(null);
 
-  const handleDrop = useCallback((e: React.DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const droppedFile = e.dataTransfer.files?.[0];
-    if (droppedFile) setFile(droppedFile);
-  }, []);
+  // Free every blob URL when the page goes away.
+  const historyRef = useRef(history);
+  historyRef.current = history;
+  useEffect(() => () => historyRef.current.forEach((r) => URL.revokeObjectURL(r.url)), []);
+
+  const pickFile = (f: File | null) => {
+    setFile(f);
+    setResult(null);
+    setError(f && f.size > MAX_BYTES ? `File is too large (max ${formatSize(MAX_BYTES)}).` : null);
+  };
 
   const handleCompress = async () => {
-    if (!file) return;
+    if (!file || file.size > MAX_BYTES) return;
     setLoading(true);
+    setError(null);
 
-    const formData = new FormData();
-    formData.append("file", file);
-    formData.append("mode", compressionMode);
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      formData.append("mode", mode);
 
-    const res = await fetch("/api/compress", {
-      method: "POST",
-      body: formData,
-    });
+      const res = await fetch("/api/compress", { method: "POST", body: formData });
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        throw new Error(body?.error || `Compression failed (${res.status})`);
+      }
 
-    if (!res.ok) {
-      alert("Compression failed");
+      const blob = await res.blob();
+      const next: Result = {
+        url: URL.createObjectURL(blob),
+        name: decodeURIComponent(res.headers.get("X-Output-Filename") || file.name),
+        originalName: file.name,
+        originalSize: file.size,
+        size: blob.size,
+        shrunk: res.headers.get("X-Compressed") === "true",
+      };
+
+      setResult(next);
+      setHistory((prev) => {
+        const all = [next, ...prev];
+        all.slice(HISTORY_LIMIT).forEach((r) => URL.revokeObjectURL(r.url));
+        return all.slice(0, HISTORY_LIMIT);
+      });
+    } catch (e) {
+      setError(e instanceof Error && e.message !== "Failed to fetch" ? e.message : "Could not reach the server.");
+    } finally {
       setLoading(false);
-      return;
     }
-
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-
-    setCompressed(url);
-    setCompressionHistory((prev) => [
-      { name: file.name, url, size: blob.size, type: file.type },
-      ...prev,
-    ]);
-    setLoading(false);
   };
 
   const handleClear = () => {
-    setFile(null);
-    setCompressed(null);
+    pickFile(null);
+    if (inputRef.current) inputRef.current.value = "";
   };
 
-  const formatSize = (size: number) =>
-    size > 1024 * 1024
-      ? `${(size / (1024 * 1024)).toFixed(2)} MB`
-      : `${(size / 1024).toFixed(2)} KB`;
-
-  const estimatedSizes = useMemo(() => {
-    if (!file) return null;
-
-    const originalSize = file.size;
-    const type = file.type || "application/octet-stream";
-    const ext = file.name.split(".").pop()?.toLowerCase() || "";
-
-    const ratios: Record<string, { quality: number; max: number }> = {
-      image: { quality: 0.9, max: 0.5 },
-      video: { quality: 0.7, max: 0.4 },
-      audio: { quality: 0.8, max: 0.4 },
-      text: { quality: 0.7, max: 0.4 },
-      office: { quality: 0.85, max: 0.5 },
-      pdf: { quality: 0.85, max: 0.5 },
-      zip: { quality: 0.85, max: 0.5 },
-      other: { quality: 0.9, max: 0.6 },
-    };
-
-    let category = "other";
-    if (type.startsWith("image")) category = "image";
-    else if (type.startsWith("video")) category = "video";
-    else if (type.startsWith("audio")) category = "audio";
-    else if (type.startsWith("text") || type.includes("json") || type.includes("html") || type.includes("javascript"))
-      category = "text";
-    else if (["doc", "docx", "xls", "xlsx", "ppt", "pptx", "mdb", "accdb"].includes(ext)) category = "office";
-    else if (ext === "pdf") category = "pdf";
-    else if (ext === "zip") category = "zip";
-
-    const ratio = ratios[category] || ratios.other;
-
-    return {
-      highQuality: originalSize * ratio.quality,
-      maxCompression: originalSize * ratio.max,
-    };
-  }, [file]);
-
   return (
-    <main className="min-h-screen bg-gray-950 text-white p-6 flex flex-col items-center pb-32">
+    <main className="min-h-screen bg-gray-950 text-white p-4 sm:p-6 flex flex-col items-center pb-32">
       <div
-        className={`w-full max-w-6xl flex-grow flex ${
-          file ? "flex-row" : "flex-col items-center justify-center"
-        } gap-8 transition-all duration-500`}
+        className={`w-full max-w-6xl flex-grow flex flex-col gap-8 ${
+          file ? "md:flex-row" : "items-center justify-center"
+        }`}
       >
-        <div className={`flex flex-col items-center ${file ? "w-1/2" : "w-full"}`}>
-          {/* Dropzone */}
-          <div
-            className={`flex flex-col items-center justify-center bg-gray-800 rounded-lg p-6 ${
-              file ? "h-80" : "h-96"
-            } w-full border-4 border-dashed transition-all duration-500 cursor-pointer`}
-            ref={dropRef}
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={handleDrop}
-            onClick={() => document.getElementById("fileInput")?.click()}
+        <div className={`flex flex-col items-center w-full ${file ? "md:w-1/2" : ""}`}>
+          {/* Dropzone: a <label> so click and keyboard (via the focusable input) both open the picker */}
+          <label
+            className={`flex flex-col items-center justify-center bg-gray-800 rounded-lg p-6 w-full border-4 border-dashed cursor-pointer transition-colors focus-within:ring-2 focus-within:ring-blue-400 ${
+              file ? "h-64 md:h-80" : "h-72 md:h-96"
+            } ${dragging ? "border-blue-400 bg-gray-700" : "border-gray-600"}`}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragging(true);
+            }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragging(false);
+              const dropped = e.dataTransfer.files?.[0];
+              if (dropped) pickFile(dropped);
+            }}
           >
-            <p className="text-xl text-center">{file ? file.name : "Drag & Drop File Here"}</p>
-            <p className="text-sm text-gray-400 mt-2">or click to select a file</p>
+            <span className="text-xl text-center break-all">{file ? file.name : "Drag & Drop File Here"}</span>
+            <span className="text-sm text-gray-400 mt-2">or click to select a file</span>
             <input
-              id="fileInput"
+              ref={inputRef}
               type="file"
-              className="hidden"
-              onChange={(e) => setFile(e.target.files?.[0] || null)}
+              className="sr-only"
+              onChange={(e) => pickFile(e.target.files?.[0] || null)}
             />
-          </div>
+          </label>
 
-          {/* Compression Mode Selector */}
-          <div className="flex items-center gap-4 mt-4">
+          <fieldset className="flex flex-wrap justify-center items-center gap-4 mt-4">
+            <legend className="sr-only">Compression mode</legend>
             <label className="flex items-center gap-2 cursor-pointer">
               <input
                 type="radio"
                 name="compressionMode"
-                value="quality"
-                checked={compressionMode === "quality"}
-                onChange={() => setCompressionMode("quality")}
+                checked={mode === "quality"}
+                onChange={() => setMode("quality")}
                 className="accent-green-500"
               />
               High Quality
@@ -138,88 +134,97 @@ export default function Home() {
               <input
                 type="radio"
                 name="compressionMode"
-                value="max"
-                checked={compressionMode === "max"}
-                onChange={() => setCompressionMode("max")}
+                checked={mode === "max"}
+                onChange={() => setMode("max")}
                 className="accent-red-500"
               />
               Maximum Compression
             </label>
-          </div>
+          </fieldset>
 
-          {/* Estimated Sizes */}
-          {estimatedSizes && (
-            <div className="mt-2 text-gray-300 text-sm text-center">
-              <p>Estimated Size (High Quality): {formatSize(estimatedSizes.highQuality)}</p>
-              <p>Estimated Size (Max Compression): {formatSize(estimatedSizes.maxCompression)}</p>
-            </div>
-          )}
-
-          {/* Compress Button */}
           {file && (
             <button
               onClick={handleCompress}
-              disabled={loading}
-              className="mt-4 bg-blue-600 hover:bg-blue-500 py-2 px-6 rounded"
+              disabled={loading || file.size > MAX_BYTES}
+              className="mt-4 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed py-2 px-6 rounded"
             >
               {loading ? "Compressing..." : "Compress File"}
             </button>
           )}
 
-          {/* Download Button */}
-          {compressed && (
-            <div className="mt-4 bg-blue-600 hover:bg-blue-500 py-2 px-6 rounded">
+          {error && (
+            <p role="alert" className="mt-4 text-red-400 text-sm text-center">
+              {error}
+            </p>
+          )}
+
+          {result && (
+            <div className="mt-4 w-full bg-gray-900 rounded-lg p-4 text-sm text-center space-y-2">
+              {result.shrunk ? (
+                <p>
+                  {formatSize(result.originalSize)} → <strong>{formatSize(result.size)}</strong>{" "}
+                  <span className="text-green-400">
+                    ({Math.round((1 - result.size / result.originalSize) * 100)}% smaller)
+                  </span>
+                </p>
+              ) : (
+                <p className="text-yellow-300">
+                  This file is already well compressed — compressing it again wouldn&apos;t make it smaller.
+                </p>
+              )}
+              {result.shrunk && isArchive(result.name) && (
+                <p className="text-gray-400">
+                  Saved as a <code>{result.name.split(".").pop()}</code> archive — open it with 7-Zip or a similar tool
+                  to get the original file back.
+                </p>
+              )}
               <a
-                href={compressed}
-                download={`compressed-${file?.name}`}
-                className="block text-center"
+                href={result.url}
+                download={result.name}
+                className="inline-block bg-blue-600 hover:bg-blue-500 py-2 px-6 rounded"
               >
-                Download Compressed File
+                Download {result.name}
               </a>
             </div>
           )}
         </div>
 
-        {/* File Info */}
         {file && (
-          <div className="w-1/2 bg-gray-900 p-6 rounded-lg flex flex-col justify-between">
-            <div className="flex justify-between items-center mb-4">
+          <div className="w-full md:w-1/2 bg-gray-900 p-6 rounded-lg">
+            <div className="flex justify-between items-center mb-4 gap-4">
               <h2 className="text-2xl font-semibold">File Info</h2>
-              <button
-                onClick={handleClear}
-                className="text-sm bg-red-600 hover:bg-red-500 px-3 py-1 rounded"
-              >
-                Clear Page
+              <button onClick={handleClear} className="text-sm bg-red-600 hover:bg-red-500 px-3 py-1 rounded">
+                Clear
               </button>
             </div>
-            <div className="space-y-3 text-sm text-gray-300">
-              <div><strong>File Name:</strong> {file.name}</div>
-              <div><strong>File Type:</strong> {file.type || "Unknown Type"}</div>
-              <div><strong>File Size:</strong> {formatSize(file.size)}</div>
+            <dl className="space-y-3 text-sm text-gray-300">
+              <div className="break-all"><dt className="inline font-bold">File Name:</dt> <dd className="inline">{file.name}</dd></div>
+              <div><dt className="inline font-bold">File Type:</dt> <dd className="inline">{file.type || "Unknown Type"}</dd></div>
+              <div><dt className="inline font-bold">File Size:</dt> <dd className="inline">{formatSize(file.size)}</dd></div>
               <div>
-                <strong>Last Modified:</strong>{" "}
-                {file.lastModified ? new Date(file.lastModified).toLocaleString() : "N/A"}
+                <dt className="inline font-bold">Last Modified:</dt>{" "}
+                <dd className="inline">{file.lastModified ? new Date(file.lastModified).toLocaleString() : "N/A"}</dd>
               </div>
-            </div>
+            </dl>
           </div>
         )}
       </div>
 
-      {/* Compression History */}
-      {compressionHistory.length > 0 && (
+      {history.length > 0 && (
         <div className="w-full max-w-6xl mt-12">
           <h2 className="text-xl font-semibold mb-4">Previously Compressed Files</h2>
           <div className="flex gap-4 overflow-x-auto pb-2">
-            {compressionHistory.map((item, idx) => (
+            {history.map((item) => (
               <a
-                key={idx}
+                key={item.url}
                 href={item.url}
-                download={`compressed-${item.name}`}
-                className="min-w-[200px] bg-gray-800 p-4 rounded hover:bg-gray-700 transition-all"
+                download={item.name}
+                className="min-w-[200px] bg-gray-800 p-4 rounded hover:bg-gray-700 transition-colors"
               >
                 <div className="text-sm font-medium truncate">{item.name}</div>
-                <div className="text-xs text-gray-400 mt-1">{item.type || "Unknown"}</div>
-                <div className="text-xs text-gray-400">{formatSize(item.size)}</div>
+                <div className="text-xs text-gray-400 mt-1">
+                  {formatSize(item.originalSize)} → {formatSize(item.size)}
+                </div>
               </a>
             ))}
           </div>

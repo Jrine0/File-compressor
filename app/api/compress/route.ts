@@ -2,197 +2,166 @@ import { NextResponse } from "next/server";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import sharp from "sharp";
-import ffmpegImport from "fluent-ffmpeg";
-import ffmpegStatic from "ffmpeg-static";
+import { promisify } from "util";
 import zlib from "zlib";
-import stream from "stream";
-import ZstdCodec from "zstd-codec";
+import sharp from "sharp";
+import ffmpeg from "fluent-ffmpeg";
+import ffmpegStatic from "ffmpeg-static";
 
-// Type definition for ffmpeg with setFfmpegPath method
-type FfmpegModule = typeof ffmpegImport & {
-  setFfmpegPath: (path: string) => void;
-};
-
-const ffmpeg = ffmpegImport as FfmpegModule;
-
-// Set ffmpeg path only if ffmpegStatic is a string
 if (typeof ffmpegStatic === "string") {
   ffmpeg.setFfmpegPath(ffmpegStatic);
 }
 
 export const runtime = "nodejs";
 
-export async function POST(req: Request) {
-  const formData = await req.formData();
-  const file = formData.get("file") as File | null;
-  const mode = (formData.get("mode") as "quality" | "max") || "quality";
+const MAX_BYTES = 200 * 1024 * 1024; // 200 MB
 
-  if (!file) {
-    return NextResponse.json({ error: "No file uploaded" }, { status: 400 });
+const brotli = promisify(zlib.brotliCompress);
+const zstd = promisify(zlib.zstdCompress);
+
+type Mode = "quality" | "max";
+type Result = { data: Buffer; name: string; type: string };
+
+const TEXT_EXTS = new Set([
+  ".txt", ".csv", ".tsv", ".md", ".json", ".xml", ".html", ".htm", ".css",
+  ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".svg", ".log", ".yaml", ".yml",
+  ".ini", ".sql",
+]);
+const TEXT_TYPES = ["application/json", "application/xml", "application/javascript", "image/svg+xml"];
+
+const X264_EXTS = new Set([".mp4", ".m4v", ".mov", ".mkv"]);
+
+export async function POST(req: Request) {
+  const declared = Number(req.headers.get("content-length") || 0);
+  if (declared > MAX_BYTES) return tooLarge();
+
+  let form: FormData;
+  try {
+    form = await req.formData();
+  } catch {
+    return NextResponse.json({ error: "Invalid upload" }, { status: 400 });
   }
 
-  const arrayBuffer = await file.arrayBuffer();
-  const buffer = Buffer.from(arrayBuffer);
+  const file = form.get("file");
+  if (!(file instanceof File)) {
+    return NextResponse.json({ error: "No file uploaded" }, { status: 400 });
+  }
+  if (file.size > MAX_BYTES) return tooLarge();
+
+  const mode: Mode = form.get("mode") === "max" ? "max" : "quality";
+  const input = Buffer.from(await file.arrayBuffer());
   const type = file.type || "application/octet-stream";
   const ext = path.extname(file.name).toLowerCase();
 
-  const officeExtensions = [
-    ".doc", ".docx", ".dot", ".dotx",
-    ".xls", ".xlsx", ".xlt", ".xltx",
-    ".ppt", ".pptx", ".pot", ".potx",
-    ".pps", ".ppsx", ".pub", ".accdb", ".mdb"
-  ];
-
-  let compressedBuffer: Buffer | null = null;
-
   try {
-    // IMAGE COMPRESSION
-    if (type.startsWith("image/")) {
-      const format = ext.replace(".", "");
-      const transformer = sharp(buffer);
+    let result: Result;
 
-      if (format === "png") {
-        compressedBuffer = await transformer
-          .png({ compressionLevel: mode === "max" ? 9 : 6 })
-          .toBuffer();
-      } else if (format === "webp") {
-        compressedBuffer = await transformer
-          .webp({ quality: mode === "max" ? 50 : 90 })
-          .toBuffer();
-      } else {
-        compressedBuffer = await transformer
-          .jpeg({ quality: mode === "max" ? 50 : 90 })
-          .toBuffer();
-      }
-    }
-
-    // VIDEO or AUDIO COMPRESSION
-    else if (type.startsWith("video/") || type.startsWith("audio/")) {
-      const tmpDir = os.tmpdir();
-      const tmpInput = path.join(tmpDir, `input${ext}`);
-      const tmpOutput = path.join(tmpDir, `output${ext}`);
-
-      await fs.promises.writeFile(tmpInput, buffer);
-
-      const isAudio = type.startsWith("audio/");
-      const crf = mode === "max" ? 36 : 23;
-      const preset = mode === "max" ? "slower" : "veryslow";
-      const bitrate = isAudio ? (mode === "max" ? "64k" : "192k") : undefined;
-
-      await new Promise<void>((resolve, reject) => {
-        let command = ffmpeg(tmpInput).outputOptions([`-crf ${crf}`, `-preset ${preset}`]);
-        if (isAudio && bitrate) {
-          command = command.audioBitrate(bitrate);
-        }
-
-        command
-          .on("error", (error: Error) => reject(error))
-          .on("end", () => resolve())
-          .save(tmpOutput);
+    if (isText(type, ext)) {
+      const data = await brotli(input, {
+        params: { [zlib.constants.BROTLI_PARAM_QUALITY]: mode === "max" ? 11 : 6 },
       });
-
-      compressedBuffer = await fs.promises.readFile(tmpOutput);
-
-      // Clean up temp files
-      fs.promises.unlink(tmpInput).catch(() => {});
-      fs.promises.unlink(tmpOutput).catch(() => {});
-    }
-
-    // TEXT / CODE / MARKUP FILES → Brotli compression
-    else if (
-      [
-        "application/json",
-        "text/plain",
-        "text/html",
-        "application/javascript",
-        "text/css",
-        "text/markdown",
-      ].includes(type)
-    ) {
-      compressedBuffer = await new Promise<Buffer>((resolve, reject) => {
-        const brotli = zlib.createBrotliCompress({
-          params: {
-            [zlib.constants.BROTLI_PARAM_QUALITY]: mode === "max" ? 11 : 6,
-          },
-        });
-
-        const chunks: Buffer[] = [];
-        const input = new stream.Readable({
-          read() {
-            this.push(buffer);
-            this.push(null);
-          },
-        });
-
-        input
-          .pipe(brotli)
-          .on("data", (chunk: Buffer) => chunks.push(chunk))
-          .on("end", () => resolve(Buffer.concat(chunks)))
-          .on("error", (err: Error) => reject(err));
+      result = { data, name: `${file.name}.br`, type: "application/x-brotli" };
+    } else if (type.startsWith("image/") && imageFormat(ext)) {
+      result = { data: await compressImage(input, ext, mode), name: file.name, type };
+    } else if (type.startsWith("video/") || type.startsWith("audio/")) {
+      result = { data: await compressMedia(input, ext, type.startsWith("audio/"), mode), name: file.name, type };
+    } else {
+      const data = await zstd(input, {
+        params: { [zlib.constants.ZSTD_c_compressionLevel]: mode === "max" ? 19 : 3 },
       });
+      result = { data, name: `${file.name}.zst`, type: "application/zstd" };
     }
 
-    // OFFICE / PDF / ARCHIVE / OTHER BINARY FILES → Zstd
-    else if (
-      [
-        "application/pdf",
-        "application/zip",
-        "application/x-msdownload",
-        "application/vnd.ms-excel",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "application/vnd.ms-powerpoint",
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-      ].includes(type) ||
-      officeExtensions.includes(ext)
-    ) {
-      compressedBuffer = await new Promise<Buffer>((resolve) => {
-        ZstdCodec.run((zstd: unknown) => {
-          type CodecType = {
-            Simple: new () => {
-              compress: (input: Uint8Array, level: number) => Uint8Array;
-            };
-          };
-          const codec = zstd as CodecType;
-          const simple = new codec.Simple();
-          const lvl = mode === "max" ? 20 : 3;
-          const result = simple.compress(buffer, lvl);
-          resolve(Buffer.from(result));
-        });
-      });
-    }
+    // Never hand back something bigger than what was uploaded.
+    const shrunk = result.data.length < input.length;
+    if (!shrunk) result = { data: input, name: file.name, type };
 
-    // FALLBACK → generic Zstd
-    else {
-      compressedBuffer = await new Promise<Buffer>((resolve) => {
-        ZstdCodec.run((zstd: unknown) => {
-          type CodecType = {
-            Simple: new () => {
-              compress: (input: Uint8Array, level: number) => Uint8Array;
-            };
-          };
-          const codec = zstd as CodecType;
-          const simple = new codec.Simple();
-          const result = simple.compress(buffer, 3);
-          resolve(Buffer.from(result));
-        });
-      });
-    }
-
-    // Return compressed file
-    if (!compressedBuffer) {
-      return NextResponse.json({ error: "Compression failed" }, { status: 500 });
-    }
-
-    return new NextResponse(new Uint8Array(compressedBuffer), {
+    return new NextResponse(new Uint8Array(result.data), {
       headers: {
-        "Content-Type": type,
-        "Content-Disposition": `attachment; filename="${file.name}"`,
+        "Content-Type": result.type,
+        "Content-Disposition": contentDisposition(result.name),
+        "X-Output-Filename": encodeURIComponent(result.name),
+        "X-Original-Size": String(input.length),
+        "X-Compressed": String(shrunk),
       },
     });
   } catch (error) {
     console.error("Compression failed:", error);
     return NextResponse.json({ error: "Compression failed" }, { status: 500 });
   }
+}
+
+function tooLarge() {
+  return NextResponse.json(
+    { error: `File too large (max ${MAX_BYTES / 1024 / 1024} MB)` },
+    { status: 413 },
+  );
+}
+
+function isText(type: string, ext: string) {
+  return type.startsWith("text/") || TEXT_TYPES.includes(type) || TEXT_EXTS.has(ext);
+}
+
+const IMAGE_FORMATS: Record<string, "jpeg" | "png" | "webp" | "avif" | "gif"> = {
+  ".jpg": "jpeg", ".jpeg": "jpeg", ".png": "png", ".webp": "webp", ".avif": "avif", ".gif": "gif",
+};
+
+function imageFormat(ext: string) {
+  return IMAGE_FORMATS[ext];
+}
+
+async function compressImage(input: Buffer, ext: string, mode: Mode): Promise<Buffer> {
+  const max = mode === "max";
+  const format = imageFormat(ext);
+  // animated: keep every frame of GIF/WebP; rotate(): bake in EXIF orientation before metadata is dropped
+  const img = sharp(input, { animated: format === "gif" || format === "webp" }).rotate();
+
+  switch (format) {
+    case "jpeg": return img.jpeg({ quality: max ? 60 : 80, mozjpeg: true }).toBuffer();
+    case "png": return img.png({ compressionLevel: 9, effort: 10, palette: max }).toBuffer();
+    case "webp": return img.webp({ quality: max ? 55 : 80 }).toBuffer();
+    case "avif": return img.avif({ quality: max ? 40 : 60 }).toBuffer();
+    case "gif": return img.gif({ effort: 10, colours: max ? 64 : 256 }).toBuffer();
+    default: throw new Error(`Unsupported image format: ${ext}`);
+  }
+}
+
+async function compressMedia(input: Buffer, ext: string, isAudio: boolean, mode: Mode): Promise<Buffer> {
+  const max = mode === "max";
+  // Unique dir per request so concurrent uploads can't overwrite each other.
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "compress-"));
+  const inPath = path.join(dir, `in${ext}`);
+  const outPath = path.join(dir, `out${ext}`);
+
+  try {
+    await fs.promises.writeFile(inPath, input);
+
+    const opts: string[] = [];
+    if (isAudio) {
+      opts.push("-vn", "-b:a", max ? "64k" : "128k");
+    } else if (X264_EXTS.has(ext)) {
+      opts.push("-c:v", "libx264", "-crf", max ? "32" : "26", "-preset", "medium", "-c:a", "aac", "-b:a", "128k");
+      if (ext !== ".mkv") opts.push("-movflags", "+faststart");
+    } else if (ext === ".webm") {
+      opts.push("-c:v", "libvpx-vp9", "-crf", max ? "42" : "34", "-b:v", "0", "-row-mt", "1", "-c:a", "libopus");
+    }
+    // Other containers: let ffmpeg pick its default encoders for that format.
+
+    await new Promise<void>((resolve, reject) => {
+      ffmpeg(inPath)
+        .outputOptions(opts)
+        .on("error", reject)
+        .on("end", () => resolve())
+        .save(outPath);
+    });
+
+    return await fs.promises.readFile(outPath);
+  } finally {
+    fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function contentDisposition(name: string) {
+  const ascii = name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
 }

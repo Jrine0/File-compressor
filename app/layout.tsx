@@ -14,7 +14,7 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
   title: "File Compressor",
-  description: "Jrine0",
+  description: "Compress images, video, audio and files",
 };
 
 export default function RootLayout({
